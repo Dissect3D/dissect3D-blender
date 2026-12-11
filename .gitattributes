@@ -1,0 +1,2 @@
+# Keep LF on every platform so that format checks and packaged files do not depend on Git settings.
+* text=auto eol=lf

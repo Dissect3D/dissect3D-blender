@@ -1,0 +1,18 @@
+schema_version = "1.0.0"
+
+id = "dissect3d_saved_result"
+version = "0.1.0"
+name = "Dissect3D Saved Result"
+tagline = "Check and import saved Dissect3D part assemblies"
+maintainer = "Patompongbig"
+type = "add-on"
+tags = ["Import-Export"]
+
+blender_version_min = "5.0.1"
+platforms = ["windows-x64"]
+
+license = ["SPDX:GPL-3.0-or-later"]
+copyright = ["2026 Patompongbig"]
+
+[permissions]
+files = "Read result bundles and stage verified meshes"
