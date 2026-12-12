@@ -1,0 +1,7 @@
+# Python and lint caches
+__pycache__/
+*.py[cod]
+.ruff_cache/
+
+# Blender extension packages
+*.zip
