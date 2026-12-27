@@ -78,7 +78,7 @@ class AcceptedTests(ObjCase):
 
     def test_supported_attributes_and_layout(self):
         bodies = {
-            "labels": "o ชุด\ng a b\ns 1\ns off\n".encode() + TRIANGLE + FACE,
+            "labels": "o café\ng a b\ns 1\ns off\n".encode() + TRIANGLE + FACE,
             "uv and normal": TRIANGLE + b"vt 0\nvt 1 0\nvt 0 1 0\nvn 0 0 1\nf 1/1/1 2//-1 3/-1\n",
             "colors": b"v 0 0 0 1 0 0\nv 1 0 0 0 1 0\nv 0 1 0 0 0 1\n" + FACE,
             "comments": b"# x\n#MRGB ffff0000\n  v 0 0 0 # mtllib a\n\tv 1. 0e0 .0\nv +0 1E+0 -0 #\nf 1 +2 03 # 4\n",

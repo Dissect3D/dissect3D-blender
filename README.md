@@ -34,8 +34,8 @@ A result is rejected with a reason if a file is missing, damaged or unsupported.
 
 ### Source layout
 
-- `extension/dissect3d_saved_result/` is the extension. `manifest.py`, `obj.py` and `bundle.py` check results without using Blender. `scene.py` changes the scene, and `operators.py` provides the sidebar.
-- `tests/unit/` tests the checks with Python 3.11 and no extra packages.
+- `extension/dissect3d_saved_result/` is the current offline importer baseline (`manifest.py`, `obj.py`, `bundle.py` check results without Blender; `scene.py` mutates the scene; `operators.py` provides the sidebar). Reconciliation into the unified `extension/dissect3d/` package (`client/`, `core/`, `importers/`, `blender/`) is tracked under `FEAT-01` and `FEAT-02`.
+- `tests/unit/` tests the pure-Python checks with Python 3.11 and no extra packages.
 
 ### Test
 
@@ -43,8 +43,8 @@ Run these commands from the repository root. The lint commands use [uv](https://
 
 ```powershell
 python -B -m unittest discover -s tests/unit
-uvx ruff@0.17.7 format --check extension tests/unit
-uvx ruff@0.17.7 check extension tests/unit
+uvx ruff@0.17.7 format --check extension tests
+uvx ruff@0.17.7 check extension tests
 ```
 
 ### Build

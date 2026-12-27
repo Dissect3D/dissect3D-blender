@@ -3,5 +3,19 @@ __pycache__/
 *.py[cod]
 .ruff_cache/
 
-# Blender extension packages
+# Virtual environments, build outputs and packages
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
 *.zip
+
+# Local environment, temporary and editor/OS files
+.env
+.env.*
+*.log
+*.tmp
+*.blend1
+.DS_Store
+Thumbs.db

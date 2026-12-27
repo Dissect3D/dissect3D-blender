@@ -24,7 +24,7 @@ class BundleCase(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def write(self, name="saved result ชุด", record=None, arm=ARM_OBJ):
+    def write(self, name="saved result café", record=None, arm=ARM_OBJ):
         directory = self.root / name
         directory.mkdir()
         (directory / "manifest.json").write_bytes(encode(record or document()))
