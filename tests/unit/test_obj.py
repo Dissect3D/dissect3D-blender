@@ -7,10 +7,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-import part_set_fixture  # noqa: F401  (makes the extension importable)
+from part_set_fixture import TETRAHEDRON_OBJ
 
-from dissect3d_saved_result import obj
-from dissect3d_saved_result.manifest import ImportIssue, IssueKind
+from dissect3d.importers import obj
+from dissect3d.importers.manifest import ImportIssue, IssueKind
 
 TRIANGLE = b"v 0 0 0\nv 1 0 0\nv 0 1 0\n"
 FACE = b"f 1 2 3\n"
@@ -213,6 +213,61 @@ class StepTests(ObjCase):
             next(steps)
         steps.close()
         self.path.unlink()
+
+
+class PolicyTests(ObjCase):
+    def scan_with(self, data, **kwargs):
+        self.path.write_bytes(data)
+        steps = obj.scan_steps(self.path, "part.obj", **kwargs)
+        while True:
+            try:
+                next(steps)
+            except StopIteration as done:
+                return done.value
+
+    def test_partcrafter_ceilings_and_zero_area_tolerance(self):
+        self.assertEqual(obj.VERTICES_MAX, 2_500_000)
+        self.assertEqual(obj.FACES_MAX, 5_000_000)
+        mixed = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 0\nf 1 4 2\nf 1 2 3\n"
+        result = self.scan_with(mixed, allow_zero_area=True)
+        self.assertEqual(result.summary.face_count, 2)
+        self.assertEqual(result.summary.zero_area_face_count, 1)
+
+        # Weighted vertices with zero-area face still preserve both faces.
+        weighted_mixed = b"v 0 0 0 2\nv 2 0 0 2\nv 0 2 0 2\nv 0 0 0 2\nf 1 4 2\nf 1 2 3\n"
+        weighted = self.scan_with(weighted_mixed, allow_zero_area=True)
+        self.assertEqual(weighted.summary.weighted_count, 4)
+        self.assertEqual(weighted.summary.zero_area_face_count, 1)
+
+        # All-zero or repeated-index faces still fail closed.
+        for bad in (
+            b"v 0 0 0\nv 1 0 0\nv 2 0 0\nf 1 2 3\n",
+            b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 1 2\nf 1 2 3\n",
+            b"v 0 0 0\nv nan 0 0\nv 0 1 0\nf 1 2 3\n",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ImportIssue) as caught:
+                self.scan_with(bad, allow_zero_area=True)
+            self.assertEqual(caught.exception.kind, IssueKind.DAMAGED)
+
+    def test_strict_single_mesh_obj_policy(self):
+        ok = self.scan_with(TETRAHEDRON_OBJ, strict_single_mesh=True)
+        self.assertEqual((ok.summary.vertex_count, ok.summary.face_count), (4, 4))
+
+        for label, bad in (
+            ("mixed zero area", b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nv 0 0 0\nf 1 5 2\nf 1 3 2\nf 1 2 4\nf 1 4 3\n"),
+            ("too few faces", TETRAHEDRON_OBJ.removesuffix(b"f 2 3 4\n")),
+            ("negative index", TETRAHEDRON_OBJ.replace(b"f 1 3 2", b"f -4 -2 -3")),
+            ("uv directive", b"vt 0 0\n" + TETRAHEDRON_OBJ),
+            ("object directive", b"o Mesh\n" + TETRAHEDRON_OBJ),
+            ("coord > 1e6", TETRAHEDRON_OBJ.replace(b"v 1 0 0", b"v 1000001 0 0")),
+            ("line > 4096", b"#" * 4096 + b"\n" + TETRAHEDRON_OBJ),
+            ("quad face", b"v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\nf 1 2 4\nf 1 3 4\nf 2 3 4\n"),
+        ):
+            with self.subTest(label=label), self.assertRaises(ImportIssue):
+                self.scan_with(bad, strict_single_mesh=True)
+
+        with mock.patch.object(obj, "STRICT_LINES_MAX", 5), self.assertRaises(ImportIssue):
+            self.scan_with(TETRAHEDRON_OBJ, strict_single_mesh=True)
 
 
 if __name__ == "__main__":

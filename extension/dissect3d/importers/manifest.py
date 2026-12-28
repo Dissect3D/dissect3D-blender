@@ -16,10 +16,21 @@ import re
 from typing import Any
 
 PART_SET_FEATURE = "result_publication.part-set-1.0"
+WHOLE_MESH_FEATURE = "result_publication.whole-mesh-1.0"
+RP_0_1_FEATURE = "result_publication.rp-0.1"
 MANIFEST_FILENAME = "manifest.json"
 MANIFEST_BYTES_MAX = 262_144
 ARTIFACT_BYTES_MAX = 268_435_456
+SINGLE_MESH_BYTES_MAX = 1_048_576
 PARTS_MAX = 64
+
+_PART_SET_COUNT_TASKS = frozenset({"partcrafter.object", "ref.image-to-parts-count"})
+_WHOLE_MESH_TASK_ID = "dissect3d.mesh.glb-copy"
+_WHOLE_MESH_VALIDATOR_ID = "dissect3d.mesh.glb-copy.validator"
+_WHOLE_MESH_POLICY = "embedded-position-triangles-glb-v1"
+_RP_0_1_TASK_ID = "dissect3d.test.mesh-copy"
+_RP_0_1_VALIDATOR_ID = "dissect3d.test.validator"
+_RP_0_1_POLICY = "positive-index-triangular-obj-v1"
 
 _DEPTH_MAX = 32
 _NUMBER_BYTES_MAX = 64
@@ -27,6 +38,7 @@ _EXPONENT_MAX = 308
 _INPUT_OCCURRENCES_MAX = 64
 _INPUT_BYTES_MAX = 1_073_741_824
 _IDENTITY = (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)
+_IDENTITY_FLOAT = tuple(map(float, _IDENTITY))
 
 Matrix = tuple[float, ...]
 
@@ -61,16 +73,19 @@ class Artifact:
     filename: str
     byte_length: int
     sha256: str
+    format: str = "obj"
 
 
 @dataclass(frozen=True)
 class Part:
-    """One component with its column-major world placement."""
+    """One component with its column-major world placement and hierarchy metadata."""
 
     component_id: str
     part_index: int
     artifact: Artifact
     world_transform: Matrix
+    parent_id: str | None = None
+    local_transform: Matrix = _IDENTITY_FLOAT
 
 
 @dataclass(frozen=True)
@@ -83,6 +98,12 @@ class PartSet:
     publication_id: str
     manifest_sha256: str
     parts: tuple[Part, ...]
+    profile: str = PART_SET_FEATURE
+    format: str = "obj"
+    coordinate_status: str = "unknown"
+    task_id: str = ""
+    support_ref: str = ""
+    warnings: tuple[str, ...] = ()
 
 
 def _issue(kind: IssueKind, subject: str, message: str) -> ImportIssue:
@@ -131,7 +152,7 @@ def _reject_constant(token: str) -> None:
     raise ValueError(f"{token} is not JSON")
 
 
-def _check_depth(text: str) -> None:
+def check_json_depth(text: str) -> None:
     depth = 0
     # An unterminated string consumes the rest, which keeps this scan linear.
     for match in re.finditer(r'"(?:[^"\\]|\\.)*+"?|[\[\]{}]', text, re.DOTALL):
@@ -143,19 +164,24 @@ def _check_depth(text: str) -> None:
             depth -= 1
 
 
+def decode_strict_json(text: str) -> Any:
+    record = json.loads(
+        text,
+        object_pairs_hook=_unique_object,
+        parse_int=_integer_token,
+        parse_float=_decimal_token,
+        parse_constant=_reject_constant,
+    )
+    # Escaped lone surrogates parse but are not valid text.
+    json.dumps(record, ensure_ascii=False).encode("utf-8")
+    return record
+
+
 def _decode_json(raw: bytes) -> Any:
     try:
         text = raw.decode("utf-8")
-        _check_depth(text)
-        record = json.loads(
-            text,
-            object_pairs_hook=_unique_object,
-            parse_int=_integer_token,
-            parse_float=_decimal_token,
-            parse_constant=_reject_constant,
-        )
-        # Escaped lone surrogates parse but are not valid text.
-        json.dumps(record, ensure_ascii=False).encode("utf-8")
+        check_json_depth(text)
+        record = decode_strict_json(text)
     except ValueError as error:
         raise _issue(
             IssueKind.DAMAGED,
@@ -518,20 +544,95 @@ _MANIFEST = _section(
 )
 
 
+_SINGLE_COMPONENT = _section(
+    {
+        "component_id": _text(64),
+        "artifact_ids": _array(_ARTIFACT_ID, 1, 1),
+        "parent_id": _nullable(_text(64)),
+        "status": _choice("valid", "missing", "failed", "unusable"),
+        "local_transform": _TRANSFORM,
+    }
+)
+_SINGLE_ASSEMBLY = _section(
+    {
+        "matrix_storage": _choice("column_major"),
+        "vectors": _choice("column"),
+        "composition": _choice("parent_world_times_local"),
+    }
+)
+_SINGLE_COORDINATES = _section(
+    {
+        "axes": _text(64),
+        "handedness": _choice("right_handed", "left_handed", "unknown"),
+        "units": _text(64),
+        "scale_assumption": _text(128),
+    }
+)
+_SINGLE_MATERIALS = _section(
+    {"status": _choice("none", "present", "unknown"), "artifact_ids": _array(_ARTIFACT_ID, 0, 32)}
+)
+_SINGLE_PROVENANCE = _section(
+    {
+        "resolved": _RESOLVED,
+        "input_identities": _array(_INPUT_IDENTITY, 1, 1),
+        "effective_seed": _nullable(_integer()),
+        "transformations": _array(_text(1024), 0, 16),
+        "reproducibility_limits": _array(_text(1024), 1, 16),
+    }
+)
+_SINGLE_FINDING = _section({"severity": _choice("info", "warning", "error"), "code": _text(128)})
+_SINGLE_VALIDATION = _section(
+    {
+        "validator_id": _text(128),
+        "validator_revision": _text(128),
+        "policy": _text(128),
+        "geometry_valid": _boolean,
+        "copy_fidelity": _boolean,
+        "partial": _boolean,
+        "missing_components": _array(_text(64), 0, 64),
+        "findings": _array(_SINGLE_FINDING, 0, 64),
+    }
+)
+_SINGLE_MESH_MANIFEST = _section(
+    {
+        "manifest_version": _choice("1.0"),
+        "required_features": _array(_text(128), 1, 8),
+        "result_id": _text(pattern="res_[0-9a-f]{32}"),
+        "job_id": _text(pattern="job_[0-9a-f]{32}"),
+        "attempt_id": _text(pattern="att_[0-9a-f]{32}"),
+        "publication_id": _text(pattern="pub_[0-9a-f]{32}"),
+        "published_at_ms": _integer(0),
+        "files": _array(_FILE, 1, 1),
+        "components": _array(_SINGLE_COMPONENT, 1, 1),
+        "assembly": _SINGLE_ASSEMBLY,
+        "coordinates": _SINGLE_COORDINATES,
+        "materials": _SINGLE_MATERIALS,
+        "provenance": _SINGLE_PROVENANCE,
+        "validation": _SINGLE_VALIDATION,
+    }
+)
+
+
 # Result semantics
 
 
-def _check_profile(record: Any) -> None:
+def _check_profile(record: Any) -> str:
     """Name an unsupported version or feature before judging fields this version may not know."""
     _object(record, MANIFEST_FILENAME)
     version, features = record.get("manifest_version"), record.get("required_features")
     if isinstance(version, str) and version != "1.0":
         raise _unsupported("manifest_version", "is not 1.0")
     if isinstance(features, list) and features and all(isinstance(item, str) for item in features):
-        if set(features) != {PART_SET_FEATURE}:
-            raise _unsupported("required_features", f"must be exactly {PART_SET_FEATURE}")
+        unique = set(features)
+        if len(unique) != 1 or next(iter(unique)) not in _PROFILE_DECODERS:
+            supported = ", ".join(sorted(_PROFILE_DECODERS))
+            raise _unsupported("required_features", f"must be one of: {supported}")
         if len(features) != 1:
             raise _damaged("required_features", "repeats an entry")
+        return features[0]
+    if "required_features" not in record:
+        raise _damaged("required_features", "is missing")
+    raise _damaged("required_features", "must be a list of feature names")
 
 
 def _index_files(files: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -628,6 +729,17 @@ def _check_complete(record: dict[str, Any]) -> None:
 
 def _check_slice(record: dict[str, Any]) -> None:
     """Reject declared features that a texture-free image and count import cannot honour."""
+    task = record["provenance"]["resolved"]["selection"]["task"]
+    task_id, task_version = task["id"], task["version"]
+    if "mask" in task_id:
+        raise _unsupported("provenance.resolved.selection.task", "mask part-set results are not supported yet")
+    if "segment" in task_id:
+        raise _unsupported("provenance.resolved.selection.task", "segmentation part-set results are not supported yet")
+    if task_id not in _PART_SET_COUNT_TASKS or task_version != "1.0":
+        raise _unsupported("provenance.resolved.selection.task", f"task {task_id}@{task_version} is not supported")
+    inputs = record["provenance"]["resolved"]["inputs"]
+    if list(inputs.keys()) != ["image"] or len(inputs["image"]) != 1:
+        raise _unsupported("provenance.resolved.inputs", "must contain exactly one image input")
     for field, value in record["coordinates"].items():
         if value != "unknown":
             raise _unsupported(f"coordinates.{field}", "declares a convention that cannot be applied yet")
@@ -700,17 +812,41 @@ def _ordered_parts(components: list[dict[str, Any]], artifacts: list[Artifact]) 
             if not all(map(math.isfinite, world)):
                 raise _damaged(subject, "places the part outside the representable range")
             worlds[item["component_id"]] = world
-            parts.append(Part(item["component_id"], item["part_index"], artifacts[index], world))
+            parts.append(
+                Part(
+                    item["component_id"],
+                    item["part_index"],
+                    artifacts[index],
+                    world,
+                    parent_id=item["parent_id"],
+                    local_transform=local,
+                )
+            )
         pending = [index for index in pending if index not in ready]
     return tuple(parts)
 
 
-def decode_manifest(raw: bytes) -> PartSet:
-    """Return the complete supported assembly declared by the exact manifest bytes."""
-    if len(raw) > MANIFEST_BYTES_MAX:
-        raise _unsupported(MANIFEST_FILENAME, f"is larger than {MANIFEST_BYTES_MAX} bytes")
-    record = _decode_json(raw)
-    _check_profile(record)
+def _collect_warnings(record: dict[str, Any]) -> tuple[str, ...]:
+    """Collect non-blocking manifest findings and reproducibility limits without duplicates."""
+    warnings: list[str] = []
+    seen: set[str] = set()
+    for finding in record["validation"]["findings"]:
+        if finding["severity"] != "warning":
+            continue
+        code = finding["code"]
+        component_id = finding.get("component_id")
+        entry = f"{code} ({component_id})" if component_id else code
+        if entry not in seen:
+            seen.add(entry)
+            warnings.append(entry)
+    for limit in record["provenance"].get("reproducibility_limits", ()):
+        if limit not in seen:
+            seen.add(limit)
+            warnings.append(limit)
+    return tuple(warnings)
+
+
+def _decode_part_set(record: dict[str, Any], digest: str) -> PartSet:
     _MANIFEST(record, "")
     files = _index_files(record["files"])
     _check_inputs(record["provenance"]["resolved"]["inputs"])
@@ -723,11 +859,181 @@ def decode_manifest(raw: bytes) -> PartSet:
     for item in record["files"]:
         if item["mandatory"] and item["artifact_id"] not in used:
             raise _unsupported(item["filename"], "is required but is not a part mesh")
+    selection = record["provenance"]["resolved"]["selection"]
     return PartSet(
         record["result_id"],
         record["job_id"],
         record["attempt_id"],
         record["publication_id"],
-        sha256(raw).hexdigest(),
+        digest,
         _ordered_parts(record["components"], artifacts),
+        profile=PART_SET_FEATURE,
+        format="obj",
+        coordinate_status="unknown",
+        task_id=selection["task"]["id"],
+        support_ref=selection["support_ref"],
+        warnings=_collect_warnings(record),
     )
+
+
+def _decode_single_mesh(record: dict[str, Any], digest: str, *, whole_mesh: bool) -> PartSet:
+    """Validate ``whole-mesh-1.0`` (GLB) or ``rp-0.1`` (OBJ) against upstream ``validate_profile``."""
+    _SINGLE_MESH_MANIFEST(record, "")
+    if whole_mesh:
+        profile = WHOLE_MESH_FEATURE
+        expected_format = "glb"
+        expected_media = "model/gltf-binary"
+        expected_task = _WHOLE_MESH_TASK_ID
+        expected_validator = _WHOLE_MESH_VALIDATOR_ID
+        expected_policy = _WHOLE_MESH_POLICY
+        expected_coords = {
+            "axes": "y_up_z_forward_minus_x_right",
+            "handedness": "right_handed",
+            "units": "meters",
+            "scale_assumption": "declared_glTF",
+        }
+        coordinate_status = "declared_glTF"
+    else:
+        profile = RP_0_1_FEATURE
+        expected_format = "obj"
+        expected_media = "application/octet-stream"
+        expected_task = _RP_0_1_TASK_ID
+        expected_validator = _RP_0_1_VALIDATOR_ID
+        expected_policy = _RP_0_1_POLICY
+        expected_coords = {
+            "axes": "unknown",
+            "handedness": "unknown",
+            "units": "unknown",
+            "scale_assumption": "unknown",
+        }
+        coordinate_status = "unknown"
+
+    file = record["files"][0]
+    component = record["components"][0]
+    if file["role"] != "mesh" or file["format"] != expected_format or file["media_type"] != expected_media:
+        raise _unsupported(file["filename"], f"is not a {expected_format.upper()} mesh for {profile}")
+    if whole_mesh and file["filename"] != "mesh.glb":
+        raise _damaged("files[0].filename", "must be mesh.glb for whole-mesh-1.0")
+    if not 1 <= file["byte_length"] <= SINGLE_MESH_BYTES_MAX:
+        raise _unsupported(file["filename"], f"exceeds the {SINGLE_MESH_BYTES_MAX} byte limit")
+    if not file["mandatory"]:
+        raise _damaged("files[0].mandatory", "must be true")
+    if file["availability"] != "available":
+        raise _issue(
+            IssueKind.MISSING,
+            file["filename"],
+            f"The required mesh file {file['filename']} is declared unavailable. Save the result again.",
+        )
+    if file["fidelity"] != "byte_preserving_copy":
+        raise _unsupported("files[0].fidelity", "must be byte_preserving_copy")
+
+    if component["artifact_ids"] != [file["artifact_id"]]:
+        raise _damaged("components[0].artifact_ids", "must reference the sole mesh artifact")
+    if component["parent_id"] is not None:
+        raise _damaged("components[0].parent_id", "must be null")
+    if component["status"] != "valid":
+        raise _incomplete("components[0]", f"is {component['status']}")
+    local = tuple(map(float, component["local_transform"]))
+    if local != _IDENTITY_FLOAT:
+        raise _unsupported("components[0].local_transform", "must be the identity transform")
+
+    for key, expected in expected_coords.items():
+        if record["coordinates"][key] != expected:
+            raise _unsupported(f"coordinates.{key}", f"must be {expected}")
+    materials = record["materials"]
+    if materials["artifact_ids"] or (
+        materials["status"] != "none" and (whole_mesh or materials["status"] != "unknown")
+    ):
+        raise _unsupported("materials", "requires materials or textures")
+
+    provenance = record["provenance"]
+    resolved = provenance["resolved"]
+    _check_inputs(resolved["inputs"])
+    selection = resolved["selection"]
+    if selection["task"]["id"] != expected_task or selection["task"]["version"] != "1.0":
+        raise _unsupported("provenance.resolved.selection.task", f"must be {expected_task}@1.0")
+    if provenance["effective_seed"] is not None:
+        raise _damaged("provenance.effective_seed", "must be null")
+    if provenance["transformations"]:
+        raise _damaged("provenance.transformations", "must be empty")
+    input_id = provenance["input_identities"][0]
+    if (
+        input_id["media_type"] != expected_media
+        or list(resolved["inputs"].keys()) != ["mesh"]
+        or resolved["inputs"]["mesh"] != provenance["input_identities"]
+        or input_id["byte_length"] != file["byte_length"]
+        or input_id["sha256"] != file["sha256"]
+    ):
+        raise _damaged("provenance.input_identities", "does not match the mesh artifact")
+
+    validation = record["validation"]
+    if validation["validator_id"] != expected_validator or validation["policy"] != expected_policy:
+        raise _unsupported("validation", f"must match {expected_validator} / {expected_policy}")
+    if whole_mesh and validation["validator_revision"] != "1":
+        raise _unsupported("validation.validator_revision", "must be 1")
+    if not validation["geometry_valid"] or not validation["copy_fidelity"]:
+        raise _incomplete("validation", "reports a failed geometry or copy fidelity check")
+    if validation["partial"] or validation["missing_components"]:
+        raise _incomplete("validation", "reports a partial result")
+    if any(item["severity"] == "error" for item in validation["findings"]):
+        raise _incomplete("validation.findings", "reports an error")
+    if whole_mesh:
+        if resolved["effective_parameters"]:
+            raise _damaged("provenance.resolved.effective_parameters", "must be empty for whole-mesh-1.0")
+        if not any(
+            entry["validator_id"] == _WHOLE_MESH_VALIDATOR_ID
+            and entry["revision"] == "1"
+            and entry["status"] == "passed"
+            for entry in resolved["validation"]
+        ):
+            raise _incomplete("provenance.resolved.validation", "missing passed GLB validator evidence")
+
+    artifact = Artifact(
+        file["artifact_id"], file["filename"], file["byte_length"], file["sha256"], format=expected_format
+    )
+    part = Part(
+        component["component_id"],
+        0,
+        artifact,
+        _IDENTITY_FLOAT,
+        parent_id=None,
+        local_transform=_IDENTITY_FLOAT,
+    )
+    return PartSet(
+        record["result_id"],
+        record["job_id"],
+        record["attempt_id"],
+        record["publication_id"],
+        digest,
+        (part,),
+        profile=profile,
+        format=expected_format,
+        coordinate_status=coordinate_status,
+        task_id=selection["task"]["id"],
+        support_ref=selection["support_ref"],
+        warnings=_collect_warnings(record),
+    )
+
+
+def _decode_whole_mesh(record: dict[str, Any], digest: str) -> PartSet:
+    return _decode_single_mesh(record, digest, whole_mesh=True)
+
+
+def _decode_rp_0_1(record: dict[str, Any], digest: str) -> PartSet:
+    return _decode_single_mesh(record, digest, whole_mesh=False)
+
+
+_PROFILE_DECODERS: dict[str, Callable[[dict[str, Any], str], PartSet]] = {
+    PART_SET_FEATURE: _decode_part_set,
+    WHOLE_MESH_FEATURE: _decode_whole_mesh,
+    RP_0_1_FEATURE: _decode_rp_0_1,
+}
+
+
+def decode_manifest(raw: bytes) -> PartSet:
+    """Return the complete supported assembly declared by the exact manifest bytes."""
+    if len(raw) > MANIFEST_BYTES_MAX:
+        raise _unsupported(MANIFEST_FILENAME, f"is larger than {MANIFEST_BYTES_MAX} bytes")
+    record = _decode_json(raw)
+    feature = _check_profile(record)
+    return _PROFILE_DECODERS[feature](record, sha256(raw).hexdigest())

@@ -20,8 +20,17 @@ import struct
 from .manifest import ImportIssue, IssueKind
 
 LINE_BYTES_MAX = 65_536
-VERTICES_MAX = 2_000_000
-FACES_MAX = 1_000_000
+VERTICES_MAX = 2_500_000
+FACES_MAX = 5_000_000
+
+STRICT_BYTES_MAX = 1_048_576
+STRICT_VERTICES_MIN = 4
+STRICT_VERTICES_MAX = 10_000
+STRICT_FACES_MIN = 4
+STRICT_FACES_MAX = 20_000
+STRICT_LINES_MAX = 40_000
+STRICT_LINE_BYTES_MAX = 4_096
+STRICT_COORDINATE_MAX = 1_000_000.0
 
 _TOKEN_BYTES_MAX = 64
 _INDEX_BYTES_MAX = 16
@@ -29,6 +38,7 @@ _YIELD_BYTES = 16_384
 _BATCH = 4_096
 _NUMBER = re.compile(rb"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _INDEX = re.compile(rb"[+-]?[0-9]+")
+_POSITIVE_INDEX = re.compile(rb"[0-9]+")
 _DOUBLE_BITS = struct.Struct("=3Q")
 _DOUBLES = struct.Struct("=3d")
 _SINGLES = struct.Struct("=3f")
@@ -51,6 +61,7 @@ class ObjSummary:
     raw_sha256: str
     positions_sha256: str
     bounds: tuple[Vector, Vector]
+    zero_area_face_count: int = 0
 
 
 def positions_digest(coordinates: array) -> str:
@@ -85,9 +96,15 @@ def _has_area(a: Vector, b: Vector, c: Vector) -> bool:
 
 
 class _Scanner:
-    def __init__(self, name: str):
+    def __init__(self, name: str, *, allow_zero_area: bool = False, strict_single_mesh: bool = False):
         self.name = name
+        self.allow_zero_area = allow_zero_area and not strict_single_mesh
+        self.strict_single_mesh = strict_single_mesh
+        self.max_line_bytes = STRICT_LINE_BYTES_MAX if strict_single_mesh else LINE_BYTES_MAX
+        self.max_vertices = STRICT_VERTICES_MAX if strict_single_mesh else VERTICES_MAX
+        self.max_faces = STRICT_FACES_MAX if strict_single_mesh else FACES_MAX
         self.line_number = 0
+        self.total_bytes = 0
         self.uv_count = 0
         self.normal_count = 0
         self.points = array("d")
@@ -99,6 +116,7 @@ class _Scanner:
         self.used = bytearray()
         self.seen_faces: set[int] = set()
         self.has_stored_area = False
+        self.zero_area_face_count = 0
 
     def issue(self, kind: IssueKind, message: str) -> ImportIssue:
         place = f"{self.name}, line {self.line_number}" if self.line_number else self.name
@@ -111,7 +129,13 @@ class _Scanner:
         return self.issue(IssueKind.UNSUPPORTED, message)
 
     def read_line(self, line: bytes) -> None:
-        if len(line) > LINE_BYTES_MAX:
+        self.total_bytes += len(line)
+        if self.strict_single_mesh:
+            if self.total_bytes > STRICT_BYTES_MAX:
+                raise self.unsupported(f"the mesh exceeds {STRICT_BYTES_MAX} bytes")
+            if self.line_number > STRICT_LINES_MAX:
+                raise self.unsupported(f"the mesh has more than {STRICT_LINES_MAX} lines")
+        if len(line) > self.max_line_bytes:
             raise self.unsupported("the line is too long")
         if line.rstrip().endswith(b"\\"):
             raise self.unsupported("continued lines are not supported")
@@ -131,13 +155,18 @@ class _Scanner:
             case b"f":
                 self.add_face(self.values(words))
             case b"vt":
-                self.uv_count = self.count(self.uv_count, VERTICES_MAX, "texture coordinates")
+                if self.strict_single_mesh:
+                    raise self.unsupported("texture coordinates are not supported in single-mesh copy")
+                self.uv_count = self.count(self.uv_count, self.max_vertices, "texture coordinates")
                 self.check_attribute(self.values(words), 1)
             case b"vn":
-                self.normal_count = self.count(self.normal_count, VERTICES_MAX, "normals")
+                if self.strict_single_mesh:
+                    raise self.unsupported("normals are not supported in single-mesh copy")
+                self.normal_count = self.count(self.normal_count, self.max_vertices, "normals")
                 self.check_attribute(self.values(words), 3)
             case b"o" | b"g" | b"s":
-                pass
+                if self.strict_single_mesh:
+                    raise self.unsupported("the line uses an unsupported OBJ feature")
             case b"mtllib" | b"usemtl" | b"maplib" | b"usemap":
                 raise self.unsupported("materials and textures are not supported")
             case _:
@@ -180,7 +209,20 @@ class _Scanner:
         self.stored((self.numbers(words) + [0.0, 0.0])[:3])
 
     def add_vertex(self, words: list[bytes]) -> None:
-        self.count(len(self.used), VERTICES_MAX, "vertices")
+        self.count(len(self.used), self.max_vertices, "vertices")
+        if self.strict_single_mesh:
+            if len(words) != 3:
+                raise self.damaged("a vertex has the wrong number of values")
+            numbers = self.numbers(words)
+            if any(abs(value) > STRICT_COORDINATE_MAX for value in numbers):
+                raise self.damaged("a coordinate exceeds the single-mesh limit")
+            point = numbers
+            raw = positions = self.stored(_round_once(words, point))
+            self.points.extend(point)
+            self.raw += raw
+            self.positions += positions
+            self.used.append(0)
+            return
         if len(words) == 7:
             raise self.unsupported("a vertex combines a weight with a color")
         if len(words) not in (3, 4, 6):
@@ -200,6 +242,13 @@ class _Scanner:
         self.used.append(0)
 
     def resolve(self, word: bytes, available: int) -> int:
+        if self.strict_single_mesh:
+            if len(word) > _TOKEN_BYTES_MAX or not _POSITIVE_INDEX.fullmatch(word):
+                raise self.damaged("a face index is malformed")
+            index = int(word) - 1
+            if not 0 <= index < available:
+                raise self.damaged("a face refers to data that does not exist")
+            return index
         if len(word) > _INDEX_BYTES_MAX or not _INDEX.fullmatch(word):
             raise self.damaged("a face index is malformed")
         index = int(word)
@@ -209,9 +258,16 @@ class _Scanner:
         return index
 
     def add_face(self, words: list[bytes]) -> None:
-        self.count(len(self.sizes), FACES_MAX, "faces")
+        self.count(len(self.sizes), self.max_faces, "faces")
+        if self.strict_single_mesh and len(words) != 3:
+            raise self.damaged("a face must be a triangle")
         face = []
         for word in words:
+            if self.strict_single_mesh:
+                if b"/" in word:
+                    raise self.damaged("a face index is malformed")
+                face.append(self.resolve(word, len(self.used)))
+                continue
             vertex, *attributes = word.split(b"/")
             face.append(self.resolve(vertex, len(self.used)))
             if attributes:
@@ -231,7 +287,9 @@ class _Scanner:
 
         points = [tuple(self.points[index * 3 : index * 3 + 3]) for index in face]
         if not any(_has_area(points[0], b, c) for b, c in zip(points[1:], points[2:], strict=False)):
-            raise self.damaged("a face has no area")
+            if not self.allow_zero_area:
+                raise self.damaged("a face has no area")
+            self.zero_area_face_count += 1
         if not self.has_stored_area:
             points = [_SINGLES.unpack_from(self.positions, index * _SINGLES.size) for index in face]
             self.has_stored_area = any(_has_area(points[0], b, c) for b, c in zip(points[1:], points[2:], strict=False))
@@ -243,10 +301,12 @@ class _Scanner:
     def finish(self) -> Generator[None, None, ObjGeometry]:
         """Drop unused vertices and renumber the rest in place, as Blender's importer does."""
         self.line_number = 0
+        if self.strict_single_mesh and (len(self.used) < STRICT_VERTICES_MIN or len(self.sizes) < STRICT_FACES_MIN):
+            raise self.damaged("the mesh has fewer than four vertices or four faces")
         if not self.sizes:
             raise self.damaged("the mesh has no faces")
         if not self.has_stored_area:
-            raise self.damaged("the mesh is too small for Blender to represent")
+            raise self.damaged("the mesh has no usable triangle for Blender to represent")
         self.seen_faces.clear()
         size = _SINGLES.size
         ranks = array("i", bytes(4 * len(self.used)))
@@ -289,6 +349,7 @@ class _Scanner:
             raw_sha256=sha256(self.raw).hexdigest(),
             positions_sha256=sha256(self.positions).hexdigest(),
             bounds=(tuple(low), tuple(high)),
+            zero_area_face_count=self.zero_area_face_count,
         )
         return ObjGeometry(summary, weighted, self.positions)
 
@@ -313,12 +374,15 @@ def _round_once(words: list[bytes], values: list[float]) -> list[float]:
     return rounded
 
 
-def scan_steps(path: Path, name: str) -> Generator[None, None, ObjGeometry]:
+def scan_steps(
+    path: Path, name: str, *, allow_zero_area: bool = False, strict_single_mesh: bool = False
+) -> Generator[None, None, ObjGeometry]:
     """Scan one private OBJ in short steps, reporting problems against its declared name."""
-    scanner = _Scanner(name)
+    scanner = _Scanner(name, allow_zero_area=allow_zero_area, strict_single_mesh=strict_single_mesh)
+    limit = scanner.max_line_bytes + 1
     with open(path, "rb") as stream:
         pending = 0
-        while line := stream.readline(LINE_BYTES_MAX + 1):
+        while line := stream.readline(limit):
             scanner.line_number += 1
             scanner.read_line(line)
             pending += len(line)

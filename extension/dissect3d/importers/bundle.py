@@ -13,9 +13,13 @@ import stat
 import tempfile
 from typing import BinaryIO
 
+from .glb import GlbSummary, inspect_glb_steps
 from .manifest import (
     MANIFEST_BYTES_MAX,
     MANIFEST_FILENAME,
+    PART_SET_FEATURE,
+    RP_0_1_FEATURE,
+    WHOLE_MESH_FEATURE,
     Artifact,
     ImportIssue,
     IssueKind,
@@ -24,6 +28,8 @@ from .manifest import (
     decode_manifest,
 )
 from .obj import ObjSummary, Vector, scan_steps
+
+ArtifactSummary = ObjSummary | GlbSummary
 
 CHUNK_BYTES = 262_144
 
@@ -57,26 +63,52 @@ class VerifiedBundle:
         part_set: PartSet,
         scratch: Path,
         paths: dict[str, Path],
-        summaries: dict[str, ObjSummary],
+        summaries: dict[str, ArtifactSummary],
         locks: ExitStack,
+        warnings: tuple[str, ...] = (),
     ):
         self.part_set = part_set
+        self.warnings = warnings
         self._scratch = scratch
         self._paths = paths
-        self._summaries: dict[str, ObjSummary] = summaries
+        self._summaries: dict[str, ArtifactSummary] = summaries
         self._locks = locks
 
+    def artifact_path(self, part: Part) -> Path:
+        return self._paths[part.artifact.artifact_id]
+
+    def artifact_summary(self, part: Part) -> ArtifactSummary:
+        return self._summaries[part.artifact.artifact_id]
+
     def obj_path(self, part: Part) -> Path:
+        if part.artifact.format != "obj":
+            raise ImportIssue(
+                IssueKind.UNSUPPORTED,
+                "import",
+                part.artifact.filename,
+                f"{part.artifact.filename} is not an OBJ mesh and cannot use the OBJ importer.",
+            )
         return self._paths[part.artifact.artifact_id]
 
     def obj_summary(self, part: Part) -> ObjSummary:
-        return self._summaries[part.artifact.artifact_id]
+        summary = self._summaries[part.artifact.artifact_id]
+        if not isinstance(summary, ObjSummary):
+            raise ImportIssue(
+                IssueKind.UNSUPPORTED,
+                "import",
+                part.artifact.filename,
+                f"{part.artifact.filename} is not an OBJ mesh.",
+            )
+        return summary
 
     def weighted_vertices(self, part: Part) -> Iterator[tuple[int, Vector]]:
         """Yield the corrected positions of homogeneous vertices, read again from the snapshot."""
         if self.obj_summary(part).weighted_count:
+            allow_zero_area = self.part_set.profile == PART_SET_FEATURE
             with _using_scratch():
-                geometry = _drain(scan_steps(self.obj_path(part), part.artifact.filename))
+                geometry = _drain(
+                    scan_steps(self.obj_path(part), part.artifact.filename, allow_zero_area=allow_zero_area)
+                )
             yield from geometry.weighted_vertices()
 
     def close(self) -> None:
@@ -378,7 +410,7 @@ def _capture_steps(source: _SourceDirectory, artifact: Artifact, target: Path) -
         raise _source_issue(IssueKind.DAMAGED, name, f"{name} is damaged. Its content does not match the saved result.")
 
 
-def _check_placement(part: Part, summary: ObjSummary) -> None:
+def _check_placement(part: Part, summary: ArtifactSummary) -> None:
     """Require the transform and every placed vertex to fit Blender's single precision."""
     matrix = part.world_transform
     # An affine map reaches its extremes at the corners of the bounding box.
@@ -395,6 +427,37 @@ def _check_placement(part: Part, summary: ObjSummary) -> None:
             part.component_id,
             f"Part {part.component_id} is placed outside the range that Blender can store.",
         )
+
+
+def _preflight_artifact_steps(profile: str, artifact: Artifact, path: Path) -> Generator[None, None, ArtifactSummary]:
+    key = (profile, artifact.format)
+    if key == (PART_SET_FEATURE, "obj"):
+        geometry = yield from scan_steps(path, artifact.filename, allow_zero_area=True)
+        return geometry.summary
+    if key == (RP_0_1_FEATURE, "obj"):
+        geometry = yield from scan_steps(path, artifact.filename, strict_single_mesh=True)
+        return geometry.summary
+    if key == (WHOLE_MESH_FEATURE, "glb"):
+        return (yield from inspect_glb_steps(path, artifact.filename))
+    raise ImportIssue(
+        IssueKind.UNSUPPORTED,
+        "mesh",
+        artifact.filename,
+        f"Unsupported format {artifact.format} for profile {profile}.",
+    )
+
+
+def _merge_warnings(part_set: PartSet, summaries: dict[str, ArtifactSummary]) -> tuple[str, ...]:
+    warnings = list(part_set.warnings)
+    seen = set(warnings)
+    for part in part_set.parts:
+        summary = summaries[part.artifact.artifact_id]
+        if isinstance(summary, ObjSummary) and summary.zero_area_face_count:
+            entry = f"zero_area_faces_preserved ({part.component_id})"
+            if entry not in seen:
+                seen.add(entry)
+                warnings.append(entry)
+    return tuple(warnings)
 
 
 def inspect_bundle_steps(manifest_path: Path) -> Generator[None, None, VerifiedBundle]:
@@ -422,20 +485,19 @@ def inspect_bundle_steps(manifest_path: Path) -> Generator[None, None, VerifiedB
                     raise _scratch_issue("There is not enough free disk space to check this result.")
                 paths = {}
                 for index, (artifact_id, artifact) in enumerate(artifacts.items()):
-                    path = paths[artifact_id] = scratch / str(index) / "part.obj"
+                    path = paths[artifact_id] = scratch / str(index) / f"part.{artifact.format}"
                     yield from _capture_steps(source, artifact, path)
-            summaries = {}
+            summaries: dict[str, ArtifactSummary] = {}
             for artifact_id, artifact in artifacts.items():
                 path = paths[artifact_id]
                 if os.name == "nt":
                     yield from _verify_scratch_steps(locks, artifact, path)
                 with _using_scratch():
-                    geometry = yield from scan_steps(path, artifact.filename)
-                summaries[artifact_id] = geometry.summary
-                del geometry
+                    summaries[artifact_id] = yield from _preflight_artifact_steps(part_set.profile, artifact, path)
             for part in part_set.parts:
                 _check_placement(part, summaries[part.artifact.artifact_id])
-            return VerifiedBundle(part_set, scratch, paths, summaries, locks.pop_all())
+            warnings = _merge_warnings(part_set, summaries)
+            return VerifiedBundle(part_set, scratch, paths, summaries, locks.pop_all(), warnings=warnings)
     except BaseException:
         remove_scratch(scratch)
         raise

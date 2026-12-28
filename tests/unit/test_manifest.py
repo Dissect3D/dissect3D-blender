@@ -3,9 +3,28 @@
 from hashlib import sha256
 import unittest
 
-from part_set_fixture import ARM_ID, BASE_ID, EXTRA_ID, IDENTITY, artifact, document, encode, put
+from part_set_fixture import (
+    ARM_ID,
+    BASE_ID,
+    EXTRA_ID,
+    IDENTITY,
+    TETRAHEDRON_OBJ,
+    artifact,
+    document,
+    encode,
+    make_glb,
+    put,
+    single_mesh_document,
+)
 
-from dissect3d_saved_result.manifest import ImportIssue, IssueKind, decode_manifest
+from dissect3d.importers.manifest import (
+    PART_SET_FEATURE,
+    RP_0_1_FEATURE,
+    WHOLE_MESH_FEATURE,
+    ImportIssue,
+    IssueKind,
+    decode_manifest,
+)
 
 RESOLVED = ("provenance", "resolved")
 DELETE = object()
@@ -52,8 +71,8 @@ class WireTests(ManifestCase):
             "truncated": b"{",
             "trailing": good + b"{}",
             "bom": b"\xef\xbb\xbf" + good,
-            "not utf-8": good.replace(b"unit.image-count", b"\xff"),
-            "lone surrogate": good.replace(b"unit.image-count", b"\\ud800"),
+            "not utf-8": good.replace(b"ref.image-to-parts-count", b"\xff"),
+            "lone surrogate": good.replace(b"ref.image-to-parts-count", b"\\ud800"),
             "top-level array": b"[]",
             "root duplicate": good.replace(b"{", b'{"result_id": "x", ', 1),
             "nested duplicate": good.replace(b'"axes"', b'"axes": "unknown", "axes"'),
@@ -90,7 +109,7 @@ class WireTests(ManifestCase):
         for path, value in (
             (("manifest_version",), "2.0"),
             (("required_features",), ["result_publication.part-set-1.0", "result_publication.future-9.0"]),
-            (("required_features",), ["result_publication.rp-0.1"]),
+            (("required_features",), ["result_publication.future-1.0"]),
         ):
             with self.subTest(value=value):
                 record = document()
@@ -319,6 +338,77 @@ class AssemblyTests(ManifestCase):
         for item in record["components"]:
             item["local_transform"] = [1e200, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
         self.assert_rejected(encode(record), IssueKind.DAMAGED, "components[0].local_transform")
+
+
+class ProfileRegistryTests(ManifestCase):
+    def test_part_set_task_and_input_identity(self):
+        for task_id in ("partcrafter.object", "ref.image-to-parts-count"):
+            record = document()
+            put(record, RESOLVED + ("selection", "task"), {"id": task_id, "version": "1.0"})
+            decoded = decode_manifest(encode(record))
+            self.assertEqual(decoded.profile, PART_SET_FEATURE)
+            self.assertEqual(decoded.task_id, task_id)
+            self.assertEqual(decoded.parts[0].parent_id, None)
+            self.assertEqual(decoded.parts[1].parent_id, "base")
+
+        for task_id, version in (
+            ("ref.image-to-parts-mask", "1.0"),
+            ("partcrafter.segment", "1.0"),
+            ("partcrafter.object", "2.0"),
+            ("unknown.task", "1.0"),
+        ):
+            with self.subTest(task_id=task_id, version=version):
+                record = document()
+                put(record, RESOLVED + ("selection", "task"), {"id": task_id, "version": version})
+                self.assert_rejected(encode(record), IssueKind.UNSUPPORTED)
+
+        record = document()
+        item = record["provenance"]["resolved"]["inputs"]["image"][0]
+        record["provenance"]["resolved"]["inputs"] = {"image": [item, item]}
+        self.assert_rejected(encode(record), IssueKind.UNSUPPORTED)
+
+    def test_whole_mesh_and_rp_0_1_profiles(self):
+        glb_doc = single_mesh_document(make_glb(), whole_mesh=True)
+        glb_set = decode_manifest(encode(glb_doc))
+        self.assertEqual(glb_set.profile, WHOLE_MESH_FEATURE)
+        self.assertEqual(glb_set.format, "glb")
+        self.assertEqual(glb_set.coordinate_status, "declared_glTF")
+        self.assertEqual(len(glb_set.parts), 1)
+        self.assertEqual(glb_set.parts[0].artifact.format, "glb")
+
+        rp_doc = single_mesh_document(TETRAHEDRON_OBJ, whole_mesh=False)
+        rp_set = decode_manifest(encode(rp_doc))
+        self.assertEqual(rp_set.profile, RP_0_1_FEATURE)
+        self.assertEqual(rp_set.format, "obj")
+        self.assertEqual(rp_set.coordinate_status, "unknown")
+        self.assertEqual(len(rp_set.parts), 1)
+
+    def test_single_mesh_rejections(self):
+        glb_base = single_mesh_document(make_glb(), whole_mesh=True)
+        for label, mutate in (
+            ("wrong filename", lambda r: r["files"][0].update(filename="other.glb")),
+            ("non-empty params", lambda r: r["provenance"]["resolved"].update(effective_parameters={"k": 1})),
+            ("wrong validator rev", lambda r: r["validation"].update(validator_revision="2")),
+            ("non-identity", lambda r: r["components"][0]["local_transform"].__setitem__(12, 1)),
+            ("extra root key", lambda r: r.update(extra=1)),
+        ):
+            with self.subTest(label=label):
+                record = single_mesh_document(make_glb(), whole_mesh=True)
+                mutate(record)
+                with self.assertRaises(ImportIssue):
+                    decode_manifest(encode(record))
+        self.assertEqual(decode_manifest(encode(glb_base)).profile, WHOLE_MESH_FEATURE)
+
+    def test_warnings_are_collected_and_deduplicated(self):
+        record = document()
+        record["validation"]["findings"] = [
+            {"severity": "warning", "code": "zero_area_faces_preserved", "component_id": "arm", "part_index": 0},
+            {"severity": "warning", "code": "zero_area_faces_preserved", "component_id": "arm", "part_index": 0},
+            {"severity": "info", "code": "informational"},
+        ]
+        record["provenance"]["reproducibility_limits"] = ["seed non-deterministic", "seed non-deterministic"]
+        decoded = decode_manifest(encode(record))
+        self.assertEqual(decoded.warnings, ("zero_area_faces_preserved (arm)", "seed non-deterministic"))
 
 
 if __name__ == "__main__":

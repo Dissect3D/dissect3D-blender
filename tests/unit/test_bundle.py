@@ -3,14 +3,29 @@
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
-from part_set_fixture import ARM_OBJ, BASE_OBJ, EXTRA_ID, IDENTITY, artifact, document, encode
+from part_set_fixture import (
+    ARM_OBJ,
+    BASE_OBJ,
+    EXTRA_ID,
+    IDENTITY,
+    TETRAHEDRON_OBJ,
+    artifact,
+    document,
+    encode,
+    make_glb,
+    single_mesh_document,
+)
 
-from dissect3d_saved_result import bundle
-from dissect3d_saved_result.manifest import ImportIssue, IssueKind
+import dissect3d
+from dissect3d.importers import bundle
+from dissect3d.importers.glb import GlbSummary
+from dissect3d.importers.manifest import ImportIssue, IssueKind
+from dissect3d.importers.obj import ObjSummary
 
 
 class BundleCase(unittest.TestCase):
@@ -272,6 +287,55 @@ class ConfinementTests(BundleCase):
     @unittest.skipIf(os.name == "nt", "POSIX special files")
     def test_fifo_is_rejected_without_blocking(self):
         self.replace_arm(lambda outside, link: os.mkfifo(link))
+
+    def test_plain_python_import_is_lazy_and_blender_free(self):
+        self.assertTrue(callable(dissect3d.register))
+        self.assertTrue(callable(dissect3d.unregister))
+        self.assertNotIn("bpy", sys.modules)
+        self.assertNotIn("mathutils", sys.modules)
+        self.assertNotIn("dissect3d.blender.scene", sys.modules)
+        self.assertNotIn("dissect3d.blender.saved_result_ui", sys.modules)
+
+    def test_single_mesh_glb_and_rp_0_1_capture_and_cleanup(self):
+        glb_bytes = make_glb()
+        glb_dir = self.root / "glb_bundle"
+        glb_dir.mkdir()
+        (glb_dir / "manifest.json").write_bytes(encode(single_mesh_document(glb_bytes, whole_mesh=True)))
+        (glb_dir / "mesh.glb").write_bytes(glb_bytes)
+
+        with bundle.inspect_bundle(glb_dir / "manifest.json") as verified:
+            part = verified.part_set.parts[0]
+            staged = verified.artifact_path(part)
+            self.assertIsInstance(verified.artifact_summary(part), GlbSummary)
+            (glb_dir / "mesh.glb").write_bytes(b"replaced after verification")
+            self.assertEqual(staged.read_bytes(), glb_bytes)
+            with self.assertRaises(ImportIssue) as err:
+                verified.obj_path(part)
+            self.assertEqual(err.exception.kind, IssueKind.UNSUPPORTED)
+        self.assertFalse(staged.exists())
+
+        rp_dir = self.root / "rp_bundle"
+        rp_dir.mkdir()
+        (rp_dir / "manifest.json").write_bytes(encode(single_mesh_document(TETRAHEDRON_OBJ, whole_mesh=False)))
+        (rp_dir / "mesh.obj").write_bytes(TETRAHEDRON_OBJ)
+        with bundle.inspect_bundle(rp_dir / "manifest.json") as verified:
+            part = verified.part_set.parts[0]
+            staged = verified.artifact_path(part)
+            self.assertIsInstance(verified.artifact_summary(part), ObjSummary)
+            self.assertEqual(staged.read_bytes(), TETRAHEDRON_OBJ)
+        self.assertFalse(staged.exists())
+
+    def test_part_set_zero_area_warning_deduplicated_and_weighted_rescan(self):
+        mixed_weighted = b"v 0 0 0 2\nv 2 0 0 2\nv 0 2 0 2\nv 0 0 0 2\nf 1 4 2\nf 1 2 3\n"
+        record = self.with_arm(mixed_weighted)
+        record["validation"]["findings"] = [
+            {"severity": "warning", "code": "zero_area_faces_preserved", "component_id": "arm", "part_index": 0}
+        ]
+        directory = self.write("mixed_weighted", record=record, arm=mixed_weighted)
+        with bundle.inspect_bundle(directory / "manifest.json") as verified:
+            self.assertEqual(verified.warnings.count("zero_area_faces_preserved (arm)"), 1)
+            arm = verified.part_set.parts[1]
+            self.assertEqual(len(list(verified.weighted_vertices(arm))), 4)
 
 
 if __name__ == "__main__":
