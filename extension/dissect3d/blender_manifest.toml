@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
-id = "dissect3d_saved_result"
+id = "dissect3d"
 version = "0.1.0"
-name = "Dissect3D Saved Result"
-tagline = "Check and import saved Dissect3D part assemblies"
+name = "Dissect3D"
+tagline = "Verify and import saved Dissect3D 3D results offline"
 maintainer = "Patompongbig"
 type = "add-on"
 tags = ["Import-Export"]
@@ -16,3 +16,4 @@ copyright = ["2026 Patompongbig"]
 
 [permissions]
 files = "Read result bundles and stage verified meshes"
+network = "Reserved for local engine connection (offline in 0.1)"
