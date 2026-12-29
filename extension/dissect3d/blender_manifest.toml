@@ -3,7 +3,7 @@ schema_version = "1.0.0"
 id = "dissect3d"
 version = "0.1.0"
 name = "Dissect3D"
-tagline = "Verify and import saved Dissect3D 3D results offline"
+tagline = "Connect Blender to a local Dissect3D engine and import results"
 maintainer = "Patompongbig"
 type = "add-on"
 tags = ["Import-Export"]
@@ -15,5 +15,6 @@ license = ["SPDX:GPL-3.0-or-later"]
 copyright = ["2026 Patompongbig"]
 
 [permissions]
-files = "Read result bundles and stage verified meshes"
-network = "Reserved for local engine connection (offline in 0.1)"
+files = "Read bundles, stage results, and store local profile metadata"
+clipboard = "Copy a diagnostic summary when requested"
+network = "Local engine HTTPS connection and optional online actions"

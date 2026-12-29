@@ -1,14 +1,15 @@
 # SPDX-FileCopyrightText: 2026 Patompongbig
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Sidebar, File -> Import, FileHandler drag-drop, artist actions, and preview lifetime."""
+"""Preview and import saved results from the sidebar, menu, or file drop."""
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 import platform
 from textwrap import wrap
 from time import perf_counter
+from typing import Any
 from uuid import uuid4
 
 import bpy
@@ -77,7 +78,7 @@ class Target:
         )
 
     def advice(self, context: bpy.types.Context) -> str | None:
-        """Explain how to continue where this is not the current target, or return None where it is."""
+        """Explain how to return to the target, or return None when it is current."""
         if self.is_current(context):
             return None
         if self.in_window(context.window):
@@ -97,9 +98,10 @@ class Preview:
     target: Target
     steps: Generator[None, None, VerifiedBundle] | None
     bundle: VerifiedBundle | None = None
+    manifest_path: Path | None = None
     preview_id: str = field(default_factory=lambda: uuid4().hex)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         # Blender finds a registered timer by identity, so keep this exact callable.
         self.timer = partial(_advance, self)
 
@@ -115,6 +117,7 @@ class _LastOutcome:
     publication_id: str | None = None
     task_id: str = ""
     collection_uid: int | None = None
+    manifest_path: Path | None = None
 
 
 @dataclass
@@ -127,6 +130,19 @@ class _State:
 state = _State()
 # Blender's dynamic EnumProperty does not retain Python references to callback strings.
 _enum_items_cache: list[tuple[str, str, str]] = []
+_outcome_listeners: list[Callable[[dict[str, Any]], None]] = []
+
+
+def add_outcome_listener(fn: Callable[[dict[str, Any]], None]) -> None:
+    """Subscribe to import outcomes, including failures before scene mutation."""
+    if fn not in _outcome_listeners:
+        _outcome_listeners.append(fn)
+
+
+def remove_outcome_listener(fn: Callable[[dict[str, Any]], None]) -> None:
+    """Remove a previously registered import outcome listener."""
+    if fn in _outcome_listeners:
+        _outcome_listeners.remove(fn)
 
 
 def _record_outcome(
@@ -135,6 +151,7 @@ def _record_outcome(
     notice: ImportIssue | None = None,
     part_set: PartSet | None = None,
     collection: bpy.types.Collection | None = None,
+    manifest_path: Path | None = None,
 ) -> None:
     state.last = _LastOutcome(
         stage=notice.stage if notice is not None else stage,
@@ -146,14 +163,30 @@ def _record_outcome(
         publication_id=part_set.publication_id if part_set is not None else None,
         task_id=part_set.task_id if part_set is not None else "",
         collection_uid=collection.session_uid if collection is not None else None,
+        manifest_path=manifest_path,
     )
+    event = {
+        "stage": state.last.stage,
+        "error_category": state.last.error_category,
+        "error_message": str(notice) if notice is not None else None,
+        "result_id": state.last.result_id,
+        "job_id": state.last.job_id,
+        "manifest_path": str(manifest_path) if manifest_path is not None else None,
+        "collection_name": collection.name if collection is not None else None,
+    }
+    for listener in list(_outcome_listeners):
+        listener(event)
 
 
 def _build_diagnostic_text() -> str:
+    from . import engine_ui, jobs_ui
+
     preview = state.preview
     part_set = preview.bundle.part_set if preview and preview.bundle else None
     notice = state.notice
     last = state.last
+    eng = engine_ui.diagnostic_context()
+    job_ctx = jobs_ui.diagnostic_context()
     build_hash = bpy.app.build_hash
     build_str = build_hash.decode("ascii", "ignore") if isinstance(build_hash, bytes) else str(build_hash)
     if notice is not None:
@@ -162,24 +195,33 @@ def _build_diagnostic_text() -> str:
     elif preview is not None:
         stage = "preview" if preview.bundle is not None else "check"
         error_category = None
-    else:
+    elif last.stage != "idle" or last.error_category is not None:
         stage = last.stage
         error_category = last.error_category
+    else:
+        stage = job_ctx.get("stage") or last.stage
+        error_category = job_ctx.get("error_category")
+    caps = tuple(dict.fromkeys((*_CAPABILITIES, *eng.get("capabilities", ()))))
     info = DiagnosticInput(
         extension_version=_EXTENSION_VERSION,
         blender_version=bpy.app.version_string.split()[0],
         blender_build=build_str or "unknown",
         os_name=platform.system() or "unknown",
         arch=platform.machine() or "unknown",
-        capabilities=_CAPABILITIES,
+        capabilities=caps,
         stage=stage,
         error_category=error_category,
         profile=part_set.profile if part_set else last.profile,
-        result_id=part_set.result_id if part_set else last.result_id,
-        job_id=part_set.job_id if part_set else last.job_id,
+        result_id=(part_set.result_id if part_set else last.result_id) or job_ctx.get("result_id"),
+        job_id=(part_set.job_id if part_set else last.job_id) or job_ctx.get("job_id"),
         attempt_id=part_set.attempt_id if part_set else last.attempt_id,
         publication_id=part_set.publication_id if part_set else last.publication_id,
         online_access=bool(bpy.app.online_access),
+        engine_version=eng.get("engine_version"),
+        cli_version=eng.get("cli_version"),
+        endpoint_kind=eng.get("endpoint_kind"),
+        error_code=job_ctx.get("error_code"),
+        correlation_id=job_ctx.get("correlation_id"),
     )
     return format_diagnostic_summary(info)
 
@@ -202,10 +244,17 @@ def _reset_ui_selection() -> None:
 def _release(notice: ImportIssue | None = None) -> None:
     """End the current preview and delete its private files."""
     _enum_items_cache.clear()
-    preview, state.preview, state.notice = state.preview, None, notice
+    preview = state.preview
+    state.preview = None
+    state.notice = notice
     if notice is not None:
         part_set = preview.bundle.part_set if preview and preview.bundle else None
-        _record_outcome(stage=notice.stage, notice=notice, part_set=part_set)
+        _record_outcome(
+            stage=notice.stage,
+            notice=notice,
+            part_set=part_set,
+            manifest_path=preview.manifest_path if preview else None,
+        )
     if preview is None:
         return
     if bpy.app.timers.is_registered(preview.timer):
@@ -236,7 +285,8 @@ def _advance(preview: Preview) -> float | None:
             next(preview.steps)
         return 0.0
     except StopIteration as done:
-        preview.steps, preview.bundle = None, done.value
+        preview.steps = None
+        preview.bundle = done.value
         _reset_ui_selection()
     except ImportIssue as issue:
         _release(issue)
@@ -363,9 +413,10 @@ class DISSECT3D_OT_open_saved_result(bpy.types.Operator):
                 f"Select or drop a {MANIFEST_FILENAME} file of a saved result.",
             )
             state.notice = issue
-            _record_outcome(stage="files", notice=issue)
+            _record_outcome(stage="files", notice=issue, manifest_path=chosen)
             return _fail(self, issue)
-        preview = Preview(target, inspect_bundle_steps(chosen))
+        resolved_manifest = chosen.resolve()
+        preview = Preview(target, inspect_bundle_steps(resolved_manifest), manifest_path=resolved_manifest)
         bpy.app.timers.register(preview.timer)
         state.preview = preview
         _redraw()
@@ -448,7 +499,12 @@ class DISSECT3D_OT_import_saved_parts(bpy.types.Operator):
         _release(notice)
         if notice:
             return _fail(self, notice)
-        _record_outcome(stage="import", part_set=part_set, collection=collection)
+        _record_outcome(
+            stage="import",
+            part_set=part_set,
+            collection=collection,
+            manifest_path=preview.manifest_path,
+        )
         mesh_count = len([obj for obj in collection.all_objects if obj.type == "MESH"])
         verb = "Replaced" if self.choice == "REPLACE" else "Imported"
         self.report({"INFO"}, f'{verb} {mesh_count} parts in "{collection.name}"')
@@ -494,7 +550,7 @@ class DISSECT3D_OT_show_existing_collection(bpy.types.Operator):
 
 
 class DISSECT3D_OT_mark_collection_as_asset(bpy.types.Operator):
-    """Mark an imported Dissect3D Job Collection as a Blender Asset Browser asset"""
+    """Mark an imported collection as a Blender Asset Browser asset"""
 
     bl_idname = "dissect3d.mark_collection_as_asset"
     bl_label = "Mark Collection as Asset"
@@ -537,7 +593,7 @@ class DISSECT3D_OT_mark_collection_as_asset(bpy.types.Operator):
 
 
 class DISSECT3D_OT_copy_diagnostic_summary(bpy.types.Operator):
-    """Copy a redacted diagnostic summary (no paths, credentials, images or scene data) to the clipboard"""
+    """Copy a redacted diagnostic summary to the clipboard"""
 
     bl_idname = "dissect3d.copy_diagnostic_summary"
     bl_label = "Copy Redacted Diagnostic Summary"
@@ -550,7 +606,7 @@ class DISSECT3D_OT_copy_diagnostic_summary(bpy.types.Operator):
 
 
 class DISSECT3D_OT_save_diagnostic_summary(bpy.types.Operator):
-    """Save a redacted diagnostic summary (no paths, credentials, images or scene data) to a JSON file"""
+    """Save a redacted diagnostic summary as a JSON file"""
 
     bl_idname = "dissect3d.save_diagnostic_summary"
     bl_label = "Save Redacted Diagnostic Summary"
@@ -685,7 +741,8 @@ class VIEW3D_PT_dissect3d_saved_result(bpy.types.Panel):
             return
 
         ui = context.window_manager.dissect3d_preview_ui
-        layout.prop(ui, "placement", text="Placement")
+        layout.label(text="Placement")
+        layout.prop(ui, "placement", text="")
 
         if existing:
             selected_uid = existing[0].session_uid if len(existing) == 1 else int(ui.target_uid or "0")
@@ -701,14 +758,11 @@ class VIEW3D_PT_dissect3d_saved_result(bpy.types.Panel):
             show.target_uid = selected_uid
 
             replace_row = layout.row()
-            reason = None
             if chosen is None:
-                replace_row.enabled = False
                 reason = "Choose which existing collection to replace above."
             else:
                 reason = replace_eligibility(context.scene, part_set, chosen)
-                if reason is not None:
-                    replace_row.enabled = False
+            replace_row.enabled = reason is None
             replace = replace_row.operator(
                 DISSECT3D_OT_import_saved_parts.bl_idname,
                 text="Replace Existing Collection",
