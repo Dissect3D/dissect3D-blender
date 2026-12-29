@@ -1,4 +1,4 @@
-"""OBJ preflight: accepted geometry, rejected syntax and deterministic summaries."""
+"""Check accepted geometry, rejected syntax, and deterministic mesh summaries."""
 
 from array import array
 from hashlib import sha256
@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import extension_path  # noqa: F401
 from part_set_fixture import TETRAHEDRON_OBJ
 
 from dissect3d.importers import obj
@@ -225,7 +226,7 @@ class PolicyTests(ObjCase):
             except StopIteration as done:
                 return done.value
 
-    def test_partcrafter_ceilings_and_zero_area_tolerance(self):
+    def test_part_set_limits_and_zero_area_tolerance(self):
         self.assertEqual(obj.VERTICES_MAX, 2_500_000)
         self.assertEqual(obj.FACES_MAX, 5_000_000)
         mixed = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 0\nf 1 4 2\nf 1 2 3\n"

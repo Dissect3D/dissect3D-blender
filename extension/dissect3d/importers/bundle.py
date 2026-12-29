@@ -461,7 +461,11 @@ def _merge_warnings(part_set: PartSet, summaries: dict[str, ArtifactSummary]) ->
 
 
 def inspect_bundle_steps(manifest_path: Path) -> Generator[None, None, VerifiedBundle]:
-    """Verify a saved result in short steps. Closing the iterator releases everything it holds."""
+    """Capture and verify a result in short steps before returning its private copies.
+
+    Closing the iterator before completion releases its files and handles. On success,
+    the returned bundle owns them until it is closed.
+    """
     if manifest_path.name != MANIFEST_FILENAME:
         raise _source_issue(
             IssueKind.UNSUPPORTED, MANIFEST_FILENAME, f"Select the {MANIFEST_FILENAME} file of a saved result."
@@ -472,12 +476,13 @@ def inspect_bundle_steps(manifest_path: Path) -> Generator[None, None, VerifiedB
         scratch = Path(tempfile.mkdtemp(prefix="dissect3d-", dir=parent))
     try:
         with ExitStack() as locks:
-            # Only the Windows package is qualified. POSIX opens do not enforce Windows sharing modes.
+            # Keep the scratch directory open on Windows to enforce its sharing restrictions.
             if os.name == "nt":
                 _hold_scratch_directory(locks, scratch)
             with _held_directory(manifest_path.absolute().parent) as source:
                 part_set = decode_manifest(_read_manifest(source))
                 yield
+                # Several parts may refer to one artifact; capture and scan it only once.
                 artifacts = {part.artifact.artifact_id: part.artifact for part in part_set.parts}
                 with _using_scratch():
                     free = shutil.disk_usage(scratch).free

@@ -1,4 +1,4 @@
-"""Pure-Python GLB 2.0 preflight tests for embedded-position-triangles-glb-v1."""
+"""Check the supported subset of binary glTF meshes before import."""
 
 import json
 from pathlib import Path
@@ -6,6 +6,7 @@ import struct
 import tempfile
 import unittest
 
+import extension_path  # noqa: F401
 import part_set_fixture as fixtures
 
 from dissect3d.importers.glb import GLB_BYTES_MAX, GlbSummary, inspect_glb_steps

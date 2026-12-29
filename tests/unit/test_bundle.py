@@ -1,4 +1,4 @@
-"""Confined capture, integrity, scratch ownership and preview-time snapshots."""
+"""Check file access, integrity, and cleanup of temporary preview copies."""
 
 import os
 from pathlib import Path
@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+import extension_path  # noqa: F401
 from part_set_fixture import (
     ARM_OBJ,
     BASE_OBJ,
@@ -42,7 +43,9 @@ class BundleCase(unittest.TestCase):
     def write(self, name="saved result café", record=None, arm=ARM_OBJ):
         directory = self.root / name
         directory.mkdir()
-        (directory / "manifest.json").write_bytes(encode(record or document()))
+        if record is None:
+            record = document()
+        (directory / "manifest.json").write_bytes(encode(record))
         (directory / "base.obj").write_bytes(BASE_OBJ)
         if arm is not None:
             (directory / "arm.obj").write_bytes(arm)
@@ -54,8 +57,8 @@ class BundleCase(unittest.TestCase):
         return record
 
     def assert_rejected(self, path, kind, subject=None):
-        with self.assertRaises(ImportIssue) as caught:
-            bundle.inspect_bundle(path)
+        with self.assertRaises(ImportIssue) as caught, bundle.inspect_bundle(path):
+            pass
         self.assertEqual(caught.exception.kind, kind, str(caught.exception))
         if subject:
             self.assertEqual(caught.exception.subject, subject)
@@ -169,6 +172,10 @@ class RejectionTests(BundleCase):
         self.assert_rejected(self.root / "absent" / "manifest.json", IssueKind.MISSING)
         (directory / "manifest.json").write_bytes(encode(document()) + b" " * 262_144)
         self.assert_rejected(directory / "manifest.json", IssueKind.UNSUPPORTED)
+
+    def test_empty_manifest_is_rejected(self):
+        directory = self.write(record={})
+        self.assert_rejected(directory / "manifest.json", IssueKind.DAMAGED, "required_features")
 
     def test_matching_digest_does_not_excuse_unusable_geometry(self):
         for name, data, kind in (

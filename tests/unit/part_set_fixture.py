@@ -1,13 +1,9 @@
-"""Self-contained part-set documents for the public unit tests."""
+"""Build small manifests and mesh files for saved result tests."""
 
 from copy import deepcopy
 from hashlib import sha256
 import json
-from pathlib import Path
 import struct
-import sys
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "extension"))
 
 IDENTITY = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
 BASE_ID = "art_" + "a" * 32

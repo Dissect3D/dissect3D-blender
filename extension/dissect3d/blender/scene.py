@@ -83,14 +83,19 @@ def replace_eligibility(scene: bpy.types.Scene, part_set: PartSet, collection: b
         return f'"{collection.name}" is no longer a matching import in this scene.'
     if not collection.is_editable:
         return f'"{collection.name}" is linked library data and cannot be replaced. Use Import Another Copy.'
-    scenes_using = [s for s in bpy.data.scenes if collection in s.collection.children_recursive]
+    scenes_using = [other for other in bpy.data.scenes if collection in other.collection.children_recursive]
     if len(scenes_using) != 1 or scenes_using[0] != scene:
         return f'"{collection.name}" is shared across multiple scenes and cannot be replaced. Use Import Another Copy.'
-    if _owned_parts(collection, part_set) is None:
+    owned_parts = _owned_parts(collection, part_set)
+    if owned_parts is None:
         return (
             f'"{collection.name}" does not have complete component ownership tags (legacy or edited import). '
             "Use Import Another Copy."
         )
+    # Blender does not count parenting links as users. Deleting a parent can move a surviving child.
+    removed_parts = {obj for obj in owned_parts if obj.users == 1}
+    if any(obj.parent in removed_parts for obj in bpy.data.objects if obj not in removed_parts):
+        return f'Replacing "{collection.name}" would remove an object used as a parent. Use Import Another Copy.'
     return None
 
 
@@ -394,14 +399,14 @@ def _require_object_mode(context: bpy.types.Context) -> None:
 
 def _cleanup_unused_old_parts(old_parts: list[bpy.types.Object]) -> None:
     """Remove old owned objects and their meshes only when nothing else uses them."""
-    meshes: list[bpy.types.Mesh] = []
+    meshes: dict[int, bpy.types.Mesh] = {}
     for obj in old_parts:
         mesh = obj.data if isinstance(obj.data, bpy.types.Mesh) else None
         if obj.users == 0:
             bpy.data.objects.remove(obj)
             if mesh is not None:
-                meshes.append(mesh)
-    for mesh in meshes:
+                meshes[mesh.session_uid] = mesh
+    for mesh in meshes.values():
         if mesh.users == 0:
             bpy.data.meshes.remove(mesh)
 
@@ -438,6 +443,7 @@ def import_parts(
     subject = part_set.result_id
     try:
         with _restoring_on_failure(view_layer, created):
+            # Build and verify every part in a temporary collection before touching a replacement.
             staging = bpy.data.collections.new(
                 f"Dissect3D {part_set.result_id[4:12]}" if replace_collection is None else "Dissect3D Staging"
             )
@@ -480,6 +486,7 @@ def import_parts(
                     if in_layer:
                         _select(view_layer, in_layer, in_layer[0])
                 except BaseException:
+                    # The transaction cleanup removes new data; restore old links first.
                     for old_obj in old_parts:
                         if old_obj.name not in target.objects:
                             target.objects.link(old_obj)
@@ -508,7 +515,7 @@ def mark_collection_as_asset(
     description: str,
     tags: tuple[str, ...],
 ) -> None:
-    """Mark an imported Job Collection as a Blender Asset Browser asset with safe metadata."""
+    """Mark an imported collection as an Asset Browser asset and set its metadata."""
     collection.asset_mark()
     asset_data = collection.asset_data
     if asset_data is not None:

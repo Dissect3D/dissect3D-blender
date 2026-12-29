@@ -359,7 +359,7 @@ def _round_once(words: list[bytes], values: list[float]) -> list[float]:
 
     A double that lies exactly between two singles can round differently, so nudge it towards the
     original text. A negative value that vanishes becomes positive zero, unlike a written negative zero.
-    shortcut: subnormal singles have other midpoints, extend this if such coordinates matter.
+    This midpoint check does not cover subnormal single-precision values.
     """
     bits = _DOUBLE_BITS.unpack(_DOUBLES.pack(*values))
     rounded = list(values)

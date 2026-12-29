@@ -1,8 +1,9 @@
-"""Manifest decoding, profile rules and assembly composition."""
+"""Check manifest decoding, profile rules, and assembly transforms."""
 
 from hashlib import sha256
 import unittest
 
+import extension_path  # noqa: F401
 from part_set_fixture import (
     ARM_ID,
     BASE_ID,

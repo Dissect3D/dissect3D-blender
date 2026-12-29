@@ -1,10 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Patompongbig
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Decode part-set manifests and check what an offline import depends on.
-
-The shape tables mirror the public ``result_publication.part-set-1.0`` schema and
-the typed upstream decoder. This module stays independent of Blender.
-"""
+"""Decode saved result manifests and validate the fields required for import."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -378,7 +374,7 @@ _INPUT_IDENTITY = _section(
         "sha256": _DIGEST,
     }
 )
-# The schema leaves these engine records partly open. The typed upstream decoder closes them.
+# These checks define the allowed keys and value types for generation metadata.
 _SELECTION = _section(
     {
         "support_id": _text(pattern="mdl_[0-9a-f]{64}"),
@@ -727,7 +723,7 @@ def _check_complete(record: dict[str, Any]) -> None:
         raise _incomplete("validation.findings", "reports an error")
 
 
-def _check_slice(record: dict[str, Any]) -> None:
+def _check_part_set_task(record: dict[str, Any]) -> None:
     """Reject declared features that a texture-free image and count import cannot honour."""
     task = record["provenance"]["resolved"]["selection"]["task"]
     task_id, task_version = task["id"], task["version"]
@@ -852,7 +848,7 @@ def _decode_part_set(record: dict[str, Any], digest: str) -> PartSet:
     _check_inputs(record["provenance"]["resolved"]["inputs"])
     _check_references(record, files, _index_components(record, files))
     _check_complete(record)
-    _check_slice(record)
+    _check_part_set_task(record)
 
     artifacts = [_part_artifact(item, f"components[{index}]", files) for index, item in enumerate(record["components"])]
     used = {artifact.artifact_id for artifact in artifacts}
@@ -877,7 +873,7 @@ def _decode_part_set(record: dict[str, Any], digest: str) -> PartSet:
 
 
 def _decode_single_mesh(record: dict[str, Any], digest: str, *, whole_mesh: bool) -> PartSet:
-    """Validate ``whole-mesh-1.0`` (GLB) or ``rp-0.1`` (OBJ) against upstream ``validate_profile``."""
+    """Validate and decode a whole-mesh GLB or a single-mesh OBJ manifest."""
     _SINGLE_MESH_MANIFEST(record, "")
     if whole_mesh:
         profile = WHOLE_MESH_FEATURE
