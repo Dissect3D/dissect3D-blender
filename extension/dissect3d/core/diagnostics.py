@@ -36,6 +36,11 @@ class DiagnosticInput:
     attempt_id: str | None = None
     publication_id: str | None = None
     online_access: bool | None = None
+    engine_version: str | None = None
+    cli_version: str | None = None
+    endpoint_kind: str | None = None
+    error_code: str | None = None
+    correlation_id: str | None = None
 
 
 def _allow(value: str | None, pattern: re.Pattern[str]) -> str | None:
@@ -65,4 +70,15 @@ def format_diagnostic_summary(info: DiagnosticInput) -> str:
             payload[key] = safe
     if isinstance(info.online_access, bool):
         payload["online_access"] = info.online_access
+    for field_name in ("engine_version", "cli_version", "endpoint_kind", "error_code", "correlation_id"):
+        if safe := _allow(getattr(info, field_name), _SAFE_VALUE):
+            payload[field_name] = safe
     return json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
+
+def should_show_update_hint(info: dict[str, Any] | None) -> bool:
+    """Return True only when cached info.update_status.check_state is 'update_available'."""
+    if not isinstance(info, dict):
+        return False
+    update = info.get("update_status")
+    return isinstance(update, dict) and update.get("check_state") == "update_available"

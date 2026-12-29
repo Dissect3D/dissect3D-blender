@@ -1,10 +1,10 @@
-"""Pure-Python redacted diagnostic summary tests."""
+"""Check that diagnostic summaries omit private data."""
 
 import json
 import sys
 import unittest
 
-import part_set_fixture  # noqa: F401  (makes the extension importable)
+import extension_path  # noqa: F401
 
 from dissect3d.core.diagnostics import DiagnosticInput, format_diagnostic_summary
 
